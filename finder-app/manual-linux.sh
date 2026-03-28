@@ -35,9 +35,15 @@ if [ ! -e ${OUTDIR}/linux-stable/arch/${ARCH}/boot/Image ]; then
     git checkout ${KERNEL_VERSION}
 
     # TODO: Add your kernel build steps here
+    make ARCH=${ARCH} CROSS_COMPILE=${CROSS_COMPILE} mrproper
+    make ARCH=${ARCH} CROSS_COMPILE=${CROSS_COMPILE} defconfig
+    make -j4 ARCH=${ARCH} CROSS_COMPILE=${CROSS_COMPILE} all
+    make ARCH=${ARCH} CROSS_COMPILE=${CROSS_COMPILE} modules
+    make ARCH=${ARCH} CROSS_COMPILE=${CROSS_COMPILE} dtbs
 fi
 
 echo "Adding the Image in outdir"
+cp ${OUTDIR}/linux-stable/arch/${ARCH}/boot/Image ${OUTDIR}/
 
 echo "Creating the staging directory for the root filesystem"
 cd "$OUTDIR"
@@ -48,6 +54,11 @@ then
 fi
 
 # TODO: Create necessary base directories
+mkdir -p ${OUTDIR}/rootfs
+cd ${OUTDIR}/rootfs
+mkdir -p bin dev etc home lib lib64 proc sbin sys tmp usr var
+mkdir -p usr/bin usr/sbin usr/lib
+mkdir -p var/log
 
 cd "$OUTDIR"
 if [ ! -d "${OUTDIR}/busybox" ]
@@ -56,25 +67,70 @@ git clone git://busybox.net/busybox.git
     cd busybox
     git checkout ${BUSYBOX_VERSION}
     # TODO:  Configure busybox
+    make distclean
+    make defconfig
+    make ARCH=${ARCH} CROSS_COMPILE=${CROSS_COMPILE}
 else
     cd busybox
 fi
 
 # TODO: Make and install busybox
+make CONFIG_PREFIX=${OUTDIR}/rootfs ARCH=${ARCH} CROSS_COMPILE=${CROSS_COMPILE} install
 
 echo "Library dependencies"
-${CROSS_COMPILE}readelf -a bin/busybox | grep "program interpreter"
-${CROSS_COMPILE}readelf -a bin/busybox | grep "Shared library"
+${CROSS_COMPILE}readelf -a ${OUTDIR}/rootfs/bin/busybox | grep "program interpreter"
+${CROSS_COMPILE}readelf -a ${OUTDIR}/rootfs/bin/busybox | grep "Shared library"
 
 # TODO: Add library dependencies to rootfs
+LIBRARIES=$(${CROSS_COMPILE}readelf -d "${OUTDIR}/rootfs/bin/busybox" | grep NEEDED | awk '{print $NF}' | tr -d '[]')
+SYSROOT=$(${CROSS_COMPILE}gcc -print-sysroot 2>/dev/null)
+if [ -z "$SYSROOT" ]; then
+    echo "Error: Could not determine sysroot using ${CROSS_COMPILE}gcc."
+    exit 1
+fi
+
+for lib in $LIBRARIES; do
+    echo -n " -> Looking for $lib... "
+    
+    # Search the sysroot for the specific library filename
+    LIB_PATH=$(find "$SYSROOT" -name "$lib" 2>/dev/null | head -n 1)
+    
+    if [ -n "$LIB_PATH" ]; then
+        echo "Copied!"
+        
+        # Copy the original file or symlink (-a preserves symlinks)
+        cp -a "$LIB_PATH" "${OUTDIR}/rootfs/lib64"
+        
+        # Crucial Step: If it is a symlink, we MUST copy the actual file it points to as well
+        if [ -L "$LIB_PATH" ]; then
+            REAL_PATH=$(readlink -f "$LIB_PATH")
+            cp -a "$REAL_PATH" "${OUTDIR}/rootfs/lib64"
+        fi
+    else
+        echo "NOT FOUND in sysroot!"
+    fi
+done
 
 # TODO: Make device nodes
+sudo mknod -m 666 dev/null c 1 3
+sudo mknod -m 666 dev/console 5 1
 
 # TODO: Clean and build the writer utility
+cd $FINDER_APP_DIR
+make clean
+make CROSS_COMPILE=${CROSS_COMPILE}
 
 # TODO: Copy the finder related scripts and executables to the /home directory
 # on the target rootfs
+cp -r {$FINDER_APP_DIR}/* ${OUTDIR}/rootfs/home
+sed -i 's#\.\./conf/assignment.txt#conf/assignment.txt#g' ${OUTDIR}/rootfs/home/finder-test.sh
 
 # TODO: Chown the root directory
+cd ${OUTDIR}/rootfs
+sudo chown -R root:root ${OUTDIR} *
 
 # TODO: Create initramfs.cpio.gz
+find . | cpio -H newc -ov --owner root:root > ${OUTDIR}/initramfs.cpio
+gzip -f ${OUTDIR}/initramfs.cpio
+
+echo "DONE"
